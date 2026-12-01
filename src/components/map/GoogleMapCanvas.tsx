@@ -6,14 +6,17 @@ import { APIProvider, Map as GoogleMap, Marker, useMap, useMapsLibrary } from '@
 
 import { env } from '@/env';
 import { distanceMeters, toLatLngs } from '@/lib/geo';
-import { tokenColor } from '@/lib/tokenColor';
 import type { GeoBox } from '@/lib/zoneFilter';
 import { EVENT_EMOJI, type RouteEvent, type TrafficSegment } from '@/navigation/events';
+import { useMapLook } from '@/state/MapLookProvider';
 
 import { type GlideFeed, type Pose, useGlideFeed } from './glide';
+import { type MapPalette, mapPalette, zoneColor } from './mapLook';
 import styles from './map.module.css';
 import { type RouteSplit, splitRouteAt } from './routeSplit';
 import type { MapCanvasProps, SelectedZone } from './types';
+import googleMapDay from './styles/googleMapDay.json';
+import googleMapNight from './styles/googleMapNight.json';
 
 const DEFAULT_ZOOM = 14;
 const DRIVING_ZOOM = 17;
@@ -32,17 +35,22 @@ interface DrawnZone<T> {
   polygon: google.maps.Polygon;
 }
 
-// Waze-style dimensional route: a darker casing under a brighter active line. Literal hex is
-// used per the design; the active blue stays close to the app's primary while reading as "route".
-const ROUTE_CASING = '#1565C0';
-const ROUTE_ACTIVE = '#2D8CFF';
-const ROUTE_ALT = '#9AA5B1';
-// Unverified (a route that could not be proven clean): the same two-layer treatment in danger red.
-const ROUTE_CASING_DANGER = '#7F1D1D';
-/** The stretch already driven: grey, beneath the route ahead. */
-const ROUTE_TRAVELED = '#9AA0A6';
+/**
+ * The Waze-like Google base map styles (same JSON as the Android app's MapStyleOptions). Used on a
+ * raster map; a map created with a Map ID ignores `styles` and takes its look from the cloud
+ * styling of that Map ID instead (see below).
+ */
+const GOOGLE_MAP_STYLES: Record<'day' | 'night', google.maps.MapTypeStyle[]> = {
+  day: googleMapDay as google.maps.MapTypeStyle[],
+  night: googleMapNight as google.maps.MapTypeStyle[],
+};
+
+// The overlay colours (route casing and active line, alternatives, the grey driven stretch, zones,
+// traffic, event pins and the arrow) come from the day or night palette in `mapLook`.
 
 export function GoogleMapCanvas(props: MapCanvasProps) {
+  const { night } = useMapLook();
+  const palette = mapPalette(night);
   const centre = props.vehicle ?? props.center ?? props.origin ?? { lat: 32.0807, lng: 34.8338 };
 
   // Whether the map is actually turned so travel points up. This mirrors the Camera below (which
@@ -78,12 +86,23 @@ export function GoogleMapCanvas(props: MapCanvasProps) {
 
   return (
     // Not selectable: a drag on the map is a pan, never the start of a text selection.
-    <div className={`${styles.canvas} dk-no-select`}>
+    <div
+      className={`${styles.canvas} dk-no-select`}
+      style={{ background: palette.background }}
+      data-map-look={night ? 'night' : 'day'}
+    >
       <APIProvider apiKey={env.googleMapsKey}>
         <GoogleMap
           // A vector Map ID lets the map rotate to the heading and tilt into 3D while driving;
           // without one Google renders a raster map that stays flat and north-up.
           mapId={env.googleMapsId || undefined}
+          // The Waze-like day/night base map. Google ignores `styles` on a map with a Map ID, so
+          // there the look is the Map ID's cloud styling in its light or dark color scheme (the
+          // map is re-created when the scheme flips); without one the JSON styles apply directly.
+          {...(env.googleMapsId
+            ? { colorScheme: night ? 'DARK' : 'LIGHT' }
+            : { styles: GOOGLE_MAP_STYLES[night ? 'night' : 'day'] })}
+          backgroundColor={palette.background}
           // Always the roadmap base (never satellite/terrain), so the driving view is a clean 3D
           // roadmap once the camera tilts.
           mapTypeId="roadmap"
@@ -100,38 +119,44 @@ export function GoogleMapCanvas(props: MapCanvasProps) {
           style={{ inlineSize: '100%', blockSize: '100%' }}
         >
           <Viewport onChange={props.onVisibleBoundsChange} />
-          <Zones zones={props.zones} onSelect={props.onZoneSelect} />
-          <DangerZones zones={props.dangerZones ?? []} onSelect={props.onZoneSelect} />
-          <Line geometry={props.naiveRoute} color={tokenColor('route-naive')} weight={3} dashed />
+          <Zones zones={props.zones} onSelect={props.onZoneSelect} palette={palette} />
+          <DangerZones
+            zones={props.dangerZones ?? []}
+            onSelect={props.onZoneSelect}
+            palette={palette}
+          />
+          <Line geometry={props.naiveRoute} color={palette.routeNaive} weight={3} dashed />
           {/* Faded alternatives sit under the selected route (zIndex 0). */}
           {(props.alternativeRoutes ?? []).map((geometry, index) => (
             <Line
               key={index}
               geometry={geometry}
-              color={ROUTE_ALT}
+              color={palette.routeAlt}
               weight={8}
               opacity={0.9}
               zIndex={0}
             />
           ))}
           {/* The unavoided comparison route: a clear warning style, never the selected one. */}
-          <Line geometry={props.unavoidedRoute} color={tokenColor('warning')} weight={5} dashed />
+          <Line geometry={props.unavoidedRoute} color={palette.warning} weight={5} dashed />
           {/* Selected route: a dimensional casing + active line, always on top of alternatives. */}
           <RouteLine
             geometry={props.route}
             verifiedClean={props.verifiedClean}
             split={split}
             glide={glide}
+            palette={palette}
           />
           <Traffic
             route={props.route}
             traffic={props.traffic ?? []}
             trimIndex={split?.behindEnd ?? 0}
+            palette={palette}
           />
           {props.origin && <Marker position={props.origin} />}
           {props.destination && <Marker position={props.destination} />}
-          <Events events={props.events ?? []} />
-          <Vehicle glide={glide} headingUp={mapHeadingUp} />
+          <Events events={props.events ?? []} palette={palette} />
+          <Vehicle glide={glide} headingUp={mapHeadingUp} palette={palette} />
           <Camera {...props} glide={glide} />
         </GoogleMap>
       </APIProvider>
@@ -195,11 +220,13 @@ function Traffic({
   route,
   traffic,
   trimIndex = 0,
+  palette,
 }: {
   route: GeoJsonLineString | null | undefined;
   traffic: TrafficSegment[];
   /** Vehicle's slice point into the full route; segments entirely behind it are dropped. */
   trimIndex?: number;
+  palette: MapPalette;
 }) {
   const map = useMap();
   const maps = useMapsLibrary('maps');
@@ -210,7 +237,7 @@ function Traffic({
       // Drop segments the driver has already passed, and clamp a straddling one to the vehicle.
       .filter((segment) => segment.toIndex > trimIndex)
       .map((segment) => {
-        const color = tokenColor(segment.level === 'heavy' ? 'danger' : 'warning');
+        const color = segment.level === 'heavy' ? palette.danger : palette.warning;
         const from = Math.max(segment.fromIndex, trimIndex);
         return new maps.Polyline({
           path: route.coordinates
@@ -225,12 +252,12 @@ function Traffic({
         });
       });
     return () => lines.forEach((line) => line.setMap(null));
-  }, [map, maps, route, traffic, trimIndex]);
+  }, [map, maps, route, traffic, trimIndex, palette]);
 
   return null;
 }
 
-function Events({ events }: { events: RouteEvent[] }) {
+function Events({ events, palette }: { events: RouteEvent[]; palette: MapPalette }) {
   return (
     <>
       {events.map((event) => (
@@ -241,9 +268,9 @@ function Events({ events }: { events: RouteEvent[] }) {
           icon={{
             path: 0,
             scale: 14,
-            fillColor: tokenColor('surface'),
+            fillColor: palette.surface,
             fillOpacity: 1,
-            strokeColor: tokenColor('border'),
+            strokeColor: palette.border,
             strokeWeight: 2,
           }}
         />
@@ -255,9 +282,11 @@ function Events({ events }: { events: RouteEvent[] }) {
 function Zones({
   zones,
   onSelect,
+  palette,
 }: {
   zones: ZoneFeature[];
   onSelect?: (selection: SelectedZone) => void;
+  palette: MapPalette;
 }) {
   const map = useMap();
   const maps = useMapsLibrary('maps');
@@ -268,6 +297,9 @@ function Zones({
   // Held in a ref so a fresh callback identity does not force that rebuild either.
   const select = useRef(onSelect);
   const clickable = Boolean(onSelect);
+  // Read when a polygon is built; a look change recolours the drawn ones in its own effect.
+  const currentPalette = useRef(palette);
+  currentPalette.current = palette;
 
   useEffect(() => {
     select.current = onSelect;
@@ -283,15 +315,11 @@ function Zones({
     }
     for (const zone of zones) {
       if (drawn.current.has(zone.properties.id)) continue;
-      // Colour each polygon by its own stringency layer, not by the requested level.
-      const color = tokenColor(`zone-${zone.properties.stringency}`);
       const polygon = new maps.Polygon({
         paths: zone.geometry.coordinates.map((ring) => ring.map(([lng, lat]) => ({ lat, lng }))),
-        strokeColor: color,
+        ...stringencyZoneStyle(currentPalette.current, zone),
         strokeOpacity: 0.95,
         strokeWeight: 2,
-        fillColor: color,
-        fillOpacity: 0.24,
         clickable,
         map,
       });
@@ -301,6 +329,13 @@ function Zones({
       drawn.current.set(zone.properties.id, { feature: zone, polygon });
     }
   }, [map, maps, zones, clickable]);
+
+  // Day/night switch: recolour the polygons already drawn instead of rebuilding them.
+  useEffect(() => {
+    drawn.current.forEach((entry) =>
+      entry.polygon.setOptions(stringencyZoneStyle(palette, entry.feature)),
+    );
+  }, [palette]);
 
   // A new map instance (or a change in interactivity) invalidates every polygon, so they are all
   // dropped and the effect above rebuilds them; on unmount they are simply cleared.
@@ -318,9 +353,11 @@ function Zones({
 function DangerZones({
   zones,
   onSelect,
+  palette,
 }: {
   zones: DangerZoneFeature[];
   onSelect?: (selection: SelectedZone) => void;
+  palette: MapPalette;
 }) {
   const map = useMap();
   const maps = useMapsLibrary('maps');
@@ -329,6 +366,8 @@ function DangerZones({
   const drawn = useRef(new Map<number, DrawnZone<DangerZoneFeature>>());
   const select = useRef(onSelect);
   const clickable = Boolean(onSelect);
+  const currentPalette = useRef(palette);
+  currentPalette.current = palette;
 
   useEffect(() => {
     select.current = onSelect;
@@ -336,9 +375,6 @@ function DangerZones({
 
   useEffect(() => {
     if (!map || !maps) return;
-    // Danger zones are a separate axis: their own violet token and a heavier outline so they
-    // never read as one of the three stringency layers.
-    const color = tokenColor('zone-danger');
     const wanted = new Map(zones.map((zone) => [zone.properties.id, zone]));
     for (const [id, entry] of drawn.current) {
       if (wanted.get(id) === entry.feature) continue;
@@ -349,11 +385,9 @@ function DangerZones({
       if (drawn.current.has(zone.properties.id)) continue;
       const polygon = new maps.Polygon({
         paths: zone.geometry.coordinates.map((ring) => ring.map(([lng, lat]) => ({ lat, lng }))),
-        strokeColor: color,
+        ...dangerZoneStyle(currentPalette.current),
         strokeOpacity: 1,
         strokeWeight: 3,
-        fillColor: color,
-        fillOpacity: 0.32,
         clickable,
         map,
       });
@@ -365,6 +399,11 @@ function DangerZones({
   }, [map, maps, zones, clickable]);
 
   useEffect(() => {
+    const style = dangerZoneStyle(palette);
+    drawn.current.forEach((entry) => entry.polygon.setOptions(style));
+  }, [palette]);
+
+  useEffect(() => {
     const entries = drawn.current;
     return () => {
       entries.forEach((entry) => entry.polygon.setMap(null));
@@ -373,6 +412,24 @@ function DangerZones({
   }, [map, maps, clickable]);
 
   return null;
+}
+
+/** Colour each stringency polygon by its own layer, not by the requested level. */
+function stringencyZoneStyle(palette: MapPalette, zone: ZoneFeature): google.maps.PolygonOptions {
+  const color = zoneColor(palette, zone.properties.stringency);
+  return { strokeColor: color, fillColor: color, fillOpacity: palette.zoneFillAlpha };
+}
+
+/**
+ * Danger zones are a separate axis: their own violet token and a heavier outline so they never
+ * read as one of the three stringency layers.
+ */
+function dangerZoneStyle(palette: MapPalette): google.maps.PolygonOptions {
+  return {
+    strokeColor: palette.zoneDanger,
+    fillColor: palette.zoneDanger,
+    fillOpacity: palette.dangerFillAlpha,
+  };
 }
 
 function Line({
@@ -432,11 +489,13 @@ function RouteLine({
   verifiedClean,
   split,
   glide,
+  palette,
 }: {
   geometry: GeoJsonLineString | null | undefined;
   verifiedClean?: boolean;
   split?: RouteSplit | null;
   glide?: GlideFeed;
+  palette: MapPalette;
 }) {
   const map = useMap();
   const maps = useMapsLibrary('maps');
@@ -455,11 +514,12 @@ function RouteLine({
   useEffect(() => {
     if (!map || !maps || !geometry) return;
     const unverified = verifiedClean === false;
-    const casingColor = unverified ? ROUTE_CASING_DANGER : ROUTE_CASING;
-    const activeColor = unverified ? tokenColor('danger') : ROUTE_ACTIVE;
+    // Unverified (a route that could not be proven clean): the same two-layer treatment in red.
+    const casingColor = unverified ? palette.routeCasingDanger : palette.routeCasing;
+    const activeColor = unverified ? palette.routeActiveDanger : palette.routeActive;
 
     const traveledOptions: google.maps.PolylineOptions = {
-      strokeColor: ROUTE_TRAVELED,
+      strokeColor: palette.traveled,
       strokeWeight: 10,
       strokeOpacity: 1,
       zIndex: 1,
@@ -511,7 +571,7 @@ function RouteLine({
       lines.current = null;
       Object.values(drawn).forEach((line) => line.setMap(null));
     };
-  }, [map, maps, geometry, verifiedClean]);
+  }, [map, maps, geometry, verifiedClean, palette]);
 
   // The bodies change only when the vehicle passes a vertex (or the route changes).
   const behindEnd = split?.behindEnd ?? null;
@@ -546,7 +606,7 @@ function RouteLine({
     };
     link(glide?.current() ?? null);
     return glide?.subscribe(link);
-  }, [geometry, verifiedClean, map, maps, behindEnd, aheadStart, glide]);
+  }, [geometry, verifiedClean, palette, map, maps, behindEnd, aheadStart, glide]);
 
   return null;
 }
@@ -555,10 +615,12 @@ function RouteLine({
 function Vehicle({
   glide,
   headingUp,
+  palette,
 }: {
   glide: GlideFeed;
   /** True when the map itself is rotated to the heading; the arrow then points straight up. */
   headingUp: boolean;
+  palette: MapPalette;
 }) {
   const map = useMap();
   const maps = useMapsLibrary('marker');
@@ -583,9 +645,11 @@ function Vehicle({
         path: google.maps.SymbolPath.FORWARD_CLOSED_ARROW,
         scale: 8,
         rotation: wanted,
-        fillColor: tokenColor('primary'),
+        // A brighter blue at night so the arrow still stands out on the navy map; the white
+        // outline keeps it apart from the blue route line in both looks.
+        fillColor: palette.puckFill,
         fillOpacity: 1,
-        strokeColor: tokenColor('surface'),
+        strokeColor: palette.puckStroke,
         strokeWeight: 2,
       });
     };
@@ -595,7 +659,7 @@ function Vehicle({
       unsubscribe();
       marker.setMap(null);
     };
-  }, [map, maps, glide, headingUp]);
+  }, [map, maps, glide, headingUp, palette]);
 
   return null;
 }

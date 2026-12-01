@@ -11,7 +11,10 @@ import { useTranslation } from 'react-i18next';
 import { toLatLngs } from '@/lib/geo';
 import { EVENT_EMOJI, type TrafficSegment } from '@/navigation/events';
 
+import { useMapLook } from '@/state/MapLookProvider';
+
 import { useGlidedPose } from './glide';
+import { mapPalette, paletteCssVars } from './mapLook';
 import styles from './map.module.css';
 import { splitRouteAt } from './routeSplit';
 import type { MapCanvasProps } from './types';
@@ -126,6 +129,9 @@ export function SchematicMap({
   events = [],
 }: MapCanvasProps) {
   const { t } = useTranslation();
+  // Day or night colours for the drawing, matching the Google map's look.
+  const { night } = useMapLook();
+  const paletteStyle = useMemo(() => paletteCssVars(mapPalette(night)), [night]);
 
   // The vehicle, the driving zoom and the heading glide between fixes, frame by frame; the frame
   // and the marker are drawn from the glided pose. The visible area reported upward stays on the
@@ -245,7 +251,11 @@ export function SchematicMap({
   return (
     // Not selectable: the SVG's own <text> glyphs and the hint below would otherwise turn a
     // pan into a text selection, and the browser would keep the rest of the drag.
-    <div className={`${styles.canvas} dk-no-select`}>
+    <div
+      className={`${styles.canvas} dk-no-select`}
+      style={paletteStyle}
+      data-map-look={night ? 'night' : 'day'}
+    >
       <svg
         viewBox={`0 0 ${WIDTH} ${HEIGHT}`}
         preserveAspectRatio="xMidYMid slice"
@@ -324,7 +334,12 @@ export function SchematicMap({
           {route && (
             <>
               {traveledPath && <path className={styles.routeTraveled} d={traveledPath} />}
-              <path className={styles.routeCasing} d={aheadPath} />
+              <path
+                className={`${styles.routeCasing} ${
+                  verifiedClean ? '' : styles['routeCasing--unverified']
+                }`}
+                d={aheadPath}
+              />
               <path
                 className={`${styles.route} ${verifiedClean ? '' : styles['route--unverified']}`}
                 d={aheadPath}

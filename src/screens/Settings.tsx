@@ -37,6 +37,7 @@ import { Button, Dialog, Select, Switch, useToast } from '@/components/ui';
 import { env } from '@/env';
 import { currentLanguage } from '@/i18n';
 import { useAuth } from '@/state/AuthProvider';
+import { type MapLookPreference, useMapLook } from '@/state/MapLookProvider';
 import { usePreferences } from '@/state/PreferencesProvider';
 import { useTrip } from '@/state/TripProvider';
 import { TAHARAT_EMAIL, TAHARAT_PHONE } from '@/lib/contacts';
@@ -379,6 +380,7 @@ function VoiceSection() {
 function DisplaySection() {
   const { t } = useTranslation();
   const { preferences, update } = usePreferences();
+  const mapLook = useMapLook();
   return (
     <div className={styles.settingsGroup}>
       <div className={styles.settingsSwitchRow}>
@@ -401,6 +403,19 @@ function DisplaySection() {
             { value: 'system', label: t('settings.themeSystem') },
             { value: 'light', label: t('settings.themeLight') },
             { value: 'dark', label: t('settings.themeDark') },
+          ]}
+        />
+      </div>
+      <div className={styles.settingsSwitchRow}>
+        <Select<MapLookPreference>
+          label={t('settings.mapLook')}
+          hint={t('settings.mapLookHint')}
+          value={mapLook.preference}
+          onValueChange={mapLook.setPreference}
+          options={[
+            { value: 'auto', label: t('settings.mapLookAuto') },
+            { value: 'day', label: t('settings.mapLookDay') },
+            { value: 'night', label: t('settings.mapLookNight') },
           ]}
         />
       </div>

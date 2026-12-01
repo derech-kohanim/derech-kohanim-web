@@ -2,7 +2,8 @@
   position: relative;
   inline-size: 100%;
   block-size: 100%;
-  background: hsl(var(--color-surface-muted));
+  /* The map look (day or night) sets the --map-* palette inline; the app theme is the fallback. */
+  background: var(--map-background, hsl(var(--color-surface-muted)));
   overflow: hidden;
 }
 
@@ -12,13 +13,14 @@
 }
 
 .grid {
-  stroke: hsl(var(--color-border));
+  stroke: var(--map-grid, hsl(var(--color-border)));
   stroke-width: 1;
   opacity: 0.7;
 }
 
 .zone {
-  fill: hsl(var(--color-zone) / 0.22);
+  fill: hsl(var(--color-zone));
+  fill-opacity: var(--map-zone-fill-alpha, 0.22);
   stroke: hsl(var(--color-zone));
   stroke-width: 2;
   stroke-dasharray: 8 5;
@@ -26,22 +28,25 @@
 
 /* Each stringency layer carries its own colour so they are distinct on the map. */
 .zoneBasic {
-  fill: hsl(var(--color-zone-basic) / 0.24);
-  stroke: hsl(var(--color-zone-basic));
+  fill: var(--map-zone-basic);
+  fill-opacity: var(--map-zone-fill-alpha);
+  stroke: var(--map-zone-basic);
   stroke-width: 2;
   stroke-dasharray: 8 5;
 }
 
 .zoneTaharat {
-  fill: hsl(var(--color-zone-taharat) / 0.26);
-  stroke: hsl(var(--color-zone-taharat));
+  fill: var(--map-zone-taharat);
+  fill-opacity: var(--map-zone-fill-alpha);
+  stroke: var(--map-zone-taharat);
   stroke-width: 2;
   stroke-dasharray: 8 5;
 }
 
 .zoneMachmirim {
-  fill: hsl(var(--color-zone-machmirim) / 0.24);
-  stroke: hsl(var(--color-zone-machmirim));
+  fill: var(--map-zone-machmirim);
+  fill-opacity: var(--map-zone-fill-alpha);
+  stroke: var(--map-zone-machmirim);
   stroke-width: 2;
   stroke-dasharray: 8 5;
 }
@@ -49,8 +54,9 @@
 /* Danger zones (Area A): a separate axis, so its own violet token and a solid, heavier outline
    that never reads as one of the three dashed stringency layers. */
 .zoneDanger {
-  fill: hsl(var(--color-zone-danger) / 0.32);
-  stroke: hsl(var(--color-zone-danger));
+  fill: var(--map-zone-danger);
+  fill-opacity: var(--map-danger-fill-alpha);
+  stroke: var(--map-zone-danger);
   stroke-width: 3;
 }
 
@@ -59,18 +65,23 @@
   cursor: pointer;
 }
 
+/* Waze-style dimensional route: a darker casing under a brighter active line. */
 .routeCasing {
   fill: none;
-  stroke: hsl(var(--color-surface));
+  stroke: var(--map-route-casing);
   stroke-width: 11;
   stroke-linecap: round;
   stroke-linejoin: round;
 }
 
+.routeCasing--unverified {
+  stroke: var(--map-route-casing-danger);
+}
+
 /* The stretch already driven, grey beneath the route ahead. */
 .routeTraveled {
   fill: none;
-  stroke: #9aa0a6;
+  stroke: var(--map-traveled);
   stroke-width: 9;
   stroke-linecap: round;
   stroke-linejoin: round;
@@ -78,20 +89,20 @@
 
 .route {
   fill: none;
-  stroke: hsl(var(--color-primary));
+  stroke: var(--map-route-active);
   stroke-width: 7;
   stroke-linecap: round;
   stroke-linejoin: round;
 }
 
 .route--unverified {
-  stroke: hsl(var(--color-danger));
+  stroke: var(--map-route-active-danger);
   stroke-dasharray: 14 9;
 }
 
 .routeNaive {
   fill: none;
-  stroke: hsl(var(--color-route-naive));
+  stroke: var(--map-route-naive);
   stroke-width: 3;
   stroke-dasharray: 9 7;
 }
@@ -99,7 +110,8 @@
 /* Unselected alternatives: muted and thinner, so the selected route stays dominant. */
 .routeAlt {
   fill: none;
-  stroke: hsl(var(--color-text-muted) / 0.55);
+  stroke: var(--map-route-alt);
+  stroke-opacity: 0.9;
   stroke-width: 5;
   stroke-linecap: round;
   stroke-linejoin: round;
@@ -108,7 +120,7 @@
 /* The unavoided comparison route: a warning colour, clearly not the clean route. */
 .routeUnavoided {
   fill: none;
-  stroke: hsl(var(--color-warning));
+  stroke: var(--map-warning);
   stroke-width: 5;
   stroke-dasharray: 12 8;
   stroke-linecap: round;
@@ -117,7 +129,7 @@
 
 .trafficHeavy {
   fill: none;
-  stroke: hsl(var(--color-danger));
+  stroke: var(--map-danger);
   stroke-width: 7;
   stroke-linecap: round;
   stroke-linejoin: round;
@@ -125,15 +137,15 @@
 
 .trafficModerate {
   fill: none;
-  stroke: hsl(var(--color-warning));
+  stroke: var(--map-warning);
   stroke-width: 7;
   stroke-linecap: round;
   stroke-linejoin: round;
 }
 
 .eventPin {
-  fill: hsl(var(--color-surface));
-  stroke: hsl(var(--color-border));
+  fill: var(--map-surface);
+  stroke: var(--map-border);
   stroke-width: 2;
 }
 
@@ -142,24 +154,24 @@
 }
 
 .endpointOuter {
-  fill: hsl(var(--color-surface));
+  fill: var(--map-surface);
 }
 
 .endpointOrigin {
-  fill: hsl(var(--color-text));
+  fill: var(--map-ink);
 }
 
 .endpointDestination {
-  fill: hsl(var(--color-primary));
+  fill: var(--map-route-active);
 }
 
 .vehicleHalo {
-  fill: hsl(var(--color-primary) / 0.22);
+  fill: var(--map-puck-halo);
 }
 
 .vehicle {
-  fill: hsl(var(--color-primary));
-  stroke: hsl(var(--color-surface));
+  fill: var(--map-puck-fill);
+  stroke: var(--map-puck-stroke);
   stroke-width: 2;
 }
 

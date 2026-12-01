@@ -15,6 +15,7 @@ import { RouteReview } from '@/screens/RouteReview';
 import { SavedPlaces } from '@/screens/SavedPlaces';
 import { Settings, SettingsSection } from '@/screens/Settings';
 import { AuthProvider, useAuth } from '@/state/AuthProvider';
+import { MapLookProvider } from '@/state/MapLookProvider';
 import { PreferencesProvider } from '@/state/PreferencesProvider';
 import { TripProvider } from '@/state/TripProvider';
 import { analytics } from '@/lib/analytics';
@@ -39,55 +40,57 @@ export function App() {
   return (
     <AuthProvider>
       <PreferencesProvider>
-        <TripProvider>
-          <ToastProvider>
-            <AnalyticsRouteTracker />
-            <ComputingDialog />
-            <Routes>
-              <Route path="/onboarding" element={<Onboarding />} />
-              <Route path="/login" element={<Login />} />
-              <Route path="/register" element={<Register />} />
-              {/* Policy and data-deletion pages are deliberately outside the onboarding gate:
-                  they must be readable before the terms are accepted, and reachable by someone
-                  who has already signed out or removed the app. */}
-              <Route path="/terms" element={<Terms />} />
-              <Route path="/privacy" element={<Privacy />} />
-              <Route path="/delete-account" element={<DeleteAccount />} />
-              <Route
-                path="/"
-                element={
-                  <RequireOnboarding>
-                    <Home />
-                  </RequireOnboarding>
-                }
-              />
-              <Route
-                path="/route"
-                element={
-                  <RequireOnboarding>
-                    <RouteReview />
-                  </RequireOnboarding>
-                }
-              />
-              <Route
-                path="/navigate"
-                element={
-                  <RequireOnboarding>
-                    <Navigation />
-                  </RequireOnboarding>
-                }
-              />
-              <Route path="/report" element={<Report />} />
-              <Route path="/settings" element={<Settings />} />
-              <Route path="/settings/:section" element={<SettingsSection />} />
-              <Route
-                path="/saved"
-                element={<SavedPlaces />}
-              />
-              <Route path="*" element={<Navigate to="/" replace />} />
-            </Routes>
-          </ToastProvider>
-        </TripProvider>
+        <MapLookProvider>
+          <TripProvider>
+            <ToastProvider>
+              <AnalyticsRouteTracker />
+              <ComputingDialog />
+              <Routes>
+                <Route path="/onboarding" element={<Onboarding />} />
+                <Route path="/login" element={<Login />} />
+                <Route path="/register" element={<Register />} />
+                {/* Policy and data-deletion pages are deliberately outside the onboarding gate:
+                    they must be readable before the terms are accepted, and reachable by someone
+                    who has already signed out or removed the app. */}
+                <Route path="/terms" element={<Terms />} />
+                <Route path="/privacy" element={<Privacy />} />
+                <Route path="/delete-account" element={<DeleteAccount />} />
+                <Route
+                  path="/"
+                  element={
+                    <RequireOnboarding>
+                      <Home />
+                    </RequireOnboarding>
+                  }
+                />
+                <Route
+                  path="/route"
+                  element={
+                    <RequireOnboarding>
+                      <RouteReview />
+                    </RequireOnboarding>
+                  }
+                />
+                <Route
+                  path="/navigate"
+                  element={
+                    <RequireOnboarding>
+                      <Navigation />
+                    </RequireOnboarding>
+                  }
+                />
+                <Route path="/report" element={<Report />} />
+                <Route path="/settings" element={<Settings />} />
+                <Route path="/settings/:section" element={<SettingsSection />} />
+                <Route
+                  path="/saved"
+                  element={<SavedPlaces />}
+                />
+                <Route path="*" element={<Navigate to="/" replace />} />
+              </Routes>
+            </ToastProvider>
+          </TripProvider>
+        </MapLookProvider>
       </PreferencesProvider>
     </AuthProvider>
   );
