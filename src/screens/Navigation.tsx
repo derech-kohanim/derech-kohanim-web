@@ -55,6 +55,7 @@ import {
 } from '@/navigation/Speedometer';
 import { StepList } from '@/navigation/StepList';
 import { AlertThrottle } from '@/navigation/tripwire';
+import { ManeuverAnnouncer, spokenRung } from '@/navigation/maneuverAnnouncer';
 import { useNavigationRun } from '@/navigation/useNavigationRun';
 import { useRouteEventBundle } from '@/navigation/useRouteEventBundle';
 import { useRouteEvents } from '@/navigation/useRouteEvents';
@@ -76,8 +77,8 @@ import navStyles from '@/navigation/navigation.module.css';
 import styles from './screens.module.css';
 
 const SPEEDS = [1, 2, 4, 8];
-/** Below this lead distance the ladder starts announcing (first rung is 800 m). */
-const ANNOUNCE_FROM_METERS = 850;
+/** Below this speed the heading is too unreliable to send with a reroute. */
+const REROUTE_HEADING_MIN_MPS = 2;
 /** In-drive reporting is temporarily hidden. Flip to re-enable the "+" button and its sheet. */
 const REPORTING_ENABLED = false;
 /** How long overview stays framed before snapping back to follow, while the vehicle is moving. */
@@ -237,6 +238,31 @@ export function Navigation() {
     if (run.status === 'arrived') analytics.event('navigation_arrived');
   }, [run.status]);
 
+  // The drive is recorded on the server as a navigation session, so the admin console sees real
+  // drives. Best effort: no network, or a route the server will not start a session on, never
+  // affects the drive. One session per drive; a reroute keeps it.
+  const session = useRef<{ id: string | null; ended: boolean }>({ id: null, ended: false });
+  const hasRoute = route != null;
+  useEffect(() => {
+    if (!route) return;
+    const current = { id: null as string | null, ended: false };
+    session.current = current;
+    api
+      .startNavigation(route.id, simulated)
+      .then((created) => {
+        current.id = created.id;
+        // The screen closed while the session was being created: close it right away.
+        if (current.ended) void api.endNavigation(created.id, false).catch(() => undefined);
+      })
+      .catch(() => undefined);
+    return () => endSession(current, false);
+    // One session per drive: keyed on there being a route, not on its id (reroutes keep it).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hasRoute, simulated]);
+  useEffect(() => {
+    if (run.status === 'arrived') endSession(session.current, true);
+  }, [run.status]);
+
   useEffect(() => {
     // Surfacing the assembled phrase makes the voice path verifiable without audio hardware.
     if (env.mock || import.meta.env.DEV) {
@@ -303,24 +329,26 @@ export function Navigation() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [zoneAlertKey, language, vt]);
 
-  // The spoken instruction is assembled from the manoeuvre fields, independent of the banner,
-  // and fires once per ladder rung as the distance counts down.
+  // The spoken instruction is assembled from the manoeuvre fields, independent of the banner.
+  // Each manoeuvre is said at most three times (early, near, now) at speed-dependent distances,
+  // the same rules as the Android app, instead of once per rung of the distance ladder.
+  const announcer = useRef(new ManeuverAnnouncer());
+  useEffect(() => {
+    announcer.current.reset();
+  }, [route?.id]);
   useEffect(() => {
     if (!maneuver || run.status !== 'navigating') return;
-    if (run.distanceToManeuverMeters > ANNOUNCE_FROM_METERS) return;
-    const { phrase, rung } = assembleManeuverPhrase(
-      maneuver,
-      run.distanceToManeuverMeters,
-      language,
-      vt,
-    );
+    const stage = announcer.current.decide(maneuver.id, run.distanceToManeuverMeters, run.speedMps);
+    if (stage === null) return;
+    const spoken = stage === 3 ? 0 : spokenRung(run.distanceToManeuverMeters);
+    const { phrase } = assembleManeuverPhrase(maneuver, spoken, language, vt);
     voiceEngine.announce({
-      id: `${maneuver.id}-${rung}`,
+      id: `${maneuver.id}-${stage}`,
       groupId: maneuver.id,
       phrase,
       priority: 'maneuver',
     });
-  }, [maneuver, run.distanceToManeuverMeters, run.status, language, vt]);
+  }, [maneuver, run.distanceToManeuverMeters, run.speedMps, run.status, language, vt]);
 
   /** Speaks the current instruction again on demand, at the live distance. */
   function repeatInstruction() {
@@ -360,7 +388,9 @@ export function Navigation() {
       phrase: assembleReroutePhrase(vt),
       priority: 'zone',
     });
-    void recomputeFrom(from).finally(() => setRecalculating(false));
+    // Moving: send the heading so the new route does not open with a U-turn.
+    const heading = run.speedMps >= REROUTE_HEADING_MIN_MPS ? run.heading : undefined;
+    void recomputeFrom(from, heading).finally(() => setRecalculating(false));
     // Intentionally keyed only on the off-route flag and connectivity: the guard above prevents
     // re-entry while a recompute is in flight, and a fresh route clears the flag in the run hook.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -847,4 +877,10 @@ export function Navigation() {
       </Dialog>
     </div>
   );
+}
+
+function endSession(session: { id: string | null; ended: boolean }, arrived: boolean): void {
+  if (session.ended) return;
+  session.ended = true;
+  if (session.id) void api.endNavigation(session.id, arrived).catch(() => undefined);
 }

@@ -65,7 +65,8 @@ interface TripApi {
   compute: (destination: Destination) => Promise<RouteResult | null>;
   recompute: () => Promise<RouteResult | null>;
   /** Recompute the current destination from a new origin, e.g. after drifting off-route. */
-  recomputeFrom: (from: LatLng) => Promise<RouteResult | null>;
+  /** Recomputes from a live position; `headingDegrees` (when moving) keeps the start direction. */
+  recomputeFrom: (from: LatLng, headingDegrees?: number) => Promise<RouteResult | null>;
   /** Abort an in-flight compute and fall back to the last stable state (kept route, else idle). */
   cancel: () => void;
   clear: () => void;
@@ -159,7 +160,11 @@ export function TripProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const runCompute = useCallback(
-    async (target: Destination, fromOrigin?: LatLng): Promise<RouteResult | null> => {
+    async (
+      target: Destination,
+      fromOrigin?: LatLng,
+      originHeadingDegrees?: number,
+    ): Promise<RouteResult | null> => {
       inFlight.current?.abort();
       const controller = new AbortController();
       inFlight.current = controller;
@@ -171,6 +176,8 @@ export function TripProvider({ children }: { children: ReactNode }) {
         const result = await api.computeRoute(
           {
             origin: fromOrigin ?? origin,
+            // A reroute while moving starts in the driving direction, not with a U-turn.
+            ...(originHeadingDegrees != null ? { originHeadingDegrees } : {}),
             destination: target.location,
             stringency: preferences.stringency,
             mode: 'drive',
@@ -275,7 +282,8 @@ export function TripProvider({ children }: { children: ReactNode }) {
   );
 
   const recomputeFrom = useCallback(
-    async (from: LatLng) => (destination ? runCompute(destination, from) : null),
+    async (from: LatLng, headingDegrees?: number) =>
+      destination ? runCompute(destination, from, headingDegrees) : null,
     [destination, runCompute],
   );
 

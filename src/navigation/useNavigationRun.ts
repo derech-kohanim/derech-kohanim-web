@@ -11,6 +11,7 @@ import type {
 import { bearingDegrees, distanceMeters, interpolate, toLatLngs } from '@/lib/geo';
 
 import { ZoneTripwire } from './tripwire';
+import { type Located, ON_ROUTE_METERS, RouteTracker } from './routeTracker';
 
 const TICK_MS = 200;
 /** Within this lead distance an upcoming forbidden zone raises the driving alert. */
@@ -150,6 +151,9 @@ export function useNavigationRun(
     null,
   );
   const offRouteHits = useRef(0);
+  /** The route segment the driver was last placed on, where the next search starts. */
+  const segmentRef = useRef(0);
+  const tracker = useMemo(() => new RouteTracker(points), [points]);
   const arrivedRef = useRef(false);
   const [gpsLost, setGpsLost] = useState(false);
   /** Timestamp of the last accepted GPS fix, for the staleness check. */
@@ -160,6 +164,7 @@ export function useNavigationRun(
   const routeId = route?.id ?? null;
   useEffect(() => {
     setTravelled(0);
+    segmentRef.current = 0;
     setOffRoute(false);
     offRouteHits.current = 0;
     arrivedRef.current = false;
@@ -192,19 +197,26 @@ export function useNavigationRun(
         lastFixAt.current = Date.now();
         setGpsLost(false);
         setRawPosition(here);
-        let bestIndex = 0;
-        let best = Number.POSITIVE_INFINITY;
-        for (let index = 0; index < points.length; index += 1) {
-          const gap = distanceMeters(points[index], here);
-          if (gap < best) {
-            best = gap;
-            bestIndex = index;
-          }
+        // Projected onto the stretch being driven (forward-biased), not the nearest vertex of
+        // the whole route: a road that passes near a later part of the route cannot make the
+        // position jump, and a long straight segment does not read as off route.
+        const located = tracker.locate(here, segmentRef.current);
+        if (!located) return;
+        if (located.offsetMeters <= ON_ROUTE_METERS) {
+          segmentRef.current = located.segmentIndex;
+          setTravelled(located.alongMeters);
         }
-        setTravelled(cumulative[bestIndex]);
-        setNearestVertex({ index: bestIndex, distance: best });
+        setNearestVertex({
+          index: Math.min(located.segmentIndex + 1, points.length - 1),
+          distance: located.offsetMeters,
+        });
 
-        if (best > OFF_ROUTE_METERS) {
+        const feedBearing = position.coords.heading;
+        const wrongWay =
+          typeof feedBearing === 'number' &&
+          !Number.isNaN(feedBearing) &&
+          drivingAgainstRoute(points, located, feedBearing, position.coords.speed ?? 0);
+        if (located.offsetMeters > OFF_ROUTE_METERS || wrongWay) {
           offRouteHits.current += 1;
           if (offRouteHits.current >= OFF_ROUTE_HITS) setOffRoute(true);
         } else {
@@ -230,7 +242,7 @@ export function useNavigationRun(
       { enableHighAccuracy: true },
     );
     return () => navigator.geolocation.clearWatch(watch);
-  }, [simulated, route, points, cumulative]);
+  }, [simulated, route, points, tracker]);
 
   // Watchdog: even without an error callback the feed can just go quiet (tunnel, urban canyon).
   // While navigating for real, flag a lost signal when no fix has arrived within GPS_STALE_MS.
@@ -415,4 +427,32 @@ export function useNavigationRun(
     restart,
     jumpToManeuver,
   };
+}
+
+/** The wrong-direction test needs real movement and a position a little off the line. */
+const WRONG_WAY_MIN_MPS = 4;
+const WRONG_WAY_MIN_OFFSET_METERS = 12;
+const WRONG_WAY_DEGREES = 70;
+
+/**
+ * Turned off the route but still close to it (a side street, the other carriageway): the
+ * distance rule alone notices only after ~45 m. Moving clearly away from the route's direction,
+ * a little off the line, is caught within a couple of fixes instead. Compared with the segment
+ * and its neighbours, so cutting a corner while turning is not mistaken for leaving the route.
+ */
+function drivingAgainstRoute(
+  points: LatLng[],
+  located: Located,
+  heading: number,
+  speedMps: number,
+): boolean {
+  if (speedMps < WRONG_WAY_MIN_MPS || located.offsetMeters < WRONG_WAY_MIN_OFFSET_METERS) return false;
+  const segments = [located.segmentIndex - 1, located.segmentIndex, located.segmentIndex + 1].filter(
+    (s) => s >= 0 && s < points.length - 1,
+  );
+  return segments.every((s) => {
+    const routeBearing = bearingDegrees(points[s], points[s + 1]);
+    const difference = Math.abs(((((heading - routeBearing) % 360) + 540) % 360) - 180);
+    return difference > WRONG_WAY_DEGREES;
+  });
 }
