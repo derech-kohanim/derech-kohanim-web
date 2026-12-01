@@ -2,21 +2,12 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import type { LatLng, NavFeedbackRating } from '@dk/shared';
 import {
   ArrowUp,
-  ChevronDown,
-  Flag,
-  ListOrdered,
+  AudioLines,
   OctagonAlert,
-  Pause,
-  Play,
-  Plus,
-  RotateCcw,
-  SkipBack,
-  SkipForward,
   ThumbsDown,
   ThumbsUp,
   Volume2,
   VolumeX,
-  X,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate, useSearchParams } from 'react-router-dom';
@@ -33,17 +24,19 @@ import { env } from '@/env';
 import { analytics } from '@/lib/analytics';
 import { useConnectivity } from '@/lib/useConnectivity';
 import { currentLanguage } from '@/i18n';
-import { formatArrival, formatDistance, formatDuration } from '@/lib/format';
+import { formatDistance } from '@/lib/format';
 import { maneuverIcon, maneuverText } from '@/lib/maneuver';
 import { useVisibleZones } from '@/lib/useVisibleZones';
 import { referenceBounds } from '@/lib/zoneFilter';
 import { EVENT_EMOJI, eventLabel, type RouteEventType } from '@/navigation/events';
 import { ReportSheet } from '@/navigation/ReportSheet';
+import { DriveBottomBar, SimulationStrip } from '@/navigation/DriveBars';
 import {
   LANES_SHOW_WITHIN_METERS,
   LaneRow,
   SecondTurn,
   StreetPill,
+  THEN_SHOW_WITHIN_METERS,
   useLongPress,
 } from '@/navigation/DriveHud';
 import {
@@ -76,7 +69,10 @@ import { VoiceSettings } from '@/voice/VoiceSettings';
 import navStyles from '@/navigation/navigation.module.css';
 import styles from './screens.module.css';
 
-const SPEEDS = [1, 2, 4, 8];
+/** While following, the car sits this fraction of the map height below the middle. */
+const DRIVER_BELOW_CENTER = 0.25;
+/** A traffic delay longer than this colours the time left in the bottom bar. */
+const TRAFFIC_DELAY_NOTICE_SECONDS = 60;
 /** Below this speed the heading is too unreliable to send with a reroute. */
 const REROUTE_HEADING_MIN_MPS = 2;
 /** In-drive reporting is temporarily hidden. Flip to re-enable the "+" button and its sheet. */
@@ -208,6 +204,8 @@ export function Navigation() {
   const [voiceDialogOpen, setVoiceDialogOpen] = useState(false);
   // Mute: a short tap toggles the voice, a long press opens the voice settings.
   const muteLongPress = useLongPress(() => setVoiceDialogOpen(true));
+  // The bottom bar's actions drawer (steps, voice, mark a problem, stop).
+  const [actionsOpen, setActionsOpen] = useState(false);
   const [feedbackRating, setFeedbackRating] = useState<NavFeedbackRating | null>(null);
   const [feedbackText, setFeedbackText] = useState('');
 
@@ -368,6 +366,9 @@ export function Navigation() {
     });
   }
 
+  // The instruction card: a tap opens the steps, a long press says the instruction again.
+  const cardLongPress = useLongPress(() => repeatInstruction());
+
   // As soon as the vehicle passes a manoeuvre, flush any instruction still being spoken for a
   // manoeuvre already behind us, so fast progress cannot leave the voice lagging.
   useEffect(() => {
@@ -507,13 +508,15 @@ export function Navigation() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [speedingBadly, limitKmh]);
 
+  // Never explain the screen to someone driving: a simulation, or standing still. Called before
+  // the early return below, so the hook order does not change once a restored route arrives.
+  const tour = useTour('drive', simulated || liveSpeedKmh < 3);
+
   if (!route) return null;
 
   const Icon = maneuverIcon(maneuver?.action ?? 'continue');
   const zoneActive = run.zoneAlert !== null;
   const speedKmh = liveSpeedKmh;
-  // Never explain the screen to someone driving: a simulation, or standing still.
-  const tour = useTour('drive', simulated || speedKmh < 3);
 
   /** Offered when the drive ends, on arrival or early, if the driver flagged problems. */
   const markedCard =
@@ -545,71 +548,93 @@ export function Navigation() {
       </div>
     ) : null;
 
+  // The top card says what comes next: a zone warning outranks the way back to the route, which
+  // outranks the driving instruction.
+  const showInstruction = !zoneActive && !returning;
+  const cardDistance = zoneActive
+    ? run.zoneAlert!.distanceMeters
+    : returning
+      ? run.rejoin!.distanceMeters
+      : run.distanceToManeuverMeters;
+  const cardText = zoneActive
+    ? t(run.zoneAlert!.inside ? 'navigation.insideZone' : 'maneuver.zone_enter', {
+        zone: language === 'he' ? run.zoneAlert!.zone.nameHe : run.zoneAlert!.zone.name,
+      })
+    : returning
+      ? t('navigation.returnToRoute')
+      : recalculating
+        ? t('navigation.recalculating')
+        : instruction;
+  const following = drivingCamera.follow && !overview;
+
   return (
     <div className={styles.navRoot}>
       {tour}
-      <button
-        type="button"
-        className={`${styles.navBanner} ${zoneActive ? styles['navBanner--zone'] : ''}`}
-        data-tour="banner"
-        onClick={() => setStepsOpen(true)}
-        aria-haspopup="dialog"
-        aria-label={t('navigation.allSteps')}
-      >
-        <span className={styles.navBannerIcon}>
-          {zoneActive ? (
-            <OctagonAlert size={44} aria-hidden />
-          ) : returning ? (
-            <ArrowUp
-              size={44}
-              aria-hidden
-              style={{ transform: `rotate(${(run.rejoin!.bearingDegrees - run.heading).toFixed(0)}deg)` }}
-            />
-          ) : (
-            <Icon size={44} aria-hidden />
+      <div className={navStyles.topCard} data-zone={zoneActive} data-tour="banner">
+        <div className={navStyles.topCardRow}>
+          {/* A tap opens the steps and what is on the route; a long press repeats the
+              instruction aloud. */}
+          <button
+            type="button"
+            className={navStyles.topCardMain}
+            onClick={() => {
+              if (cardLongPress.consumeLongPress()) return;
+              setStepsOpen(true);
+            }}
+            onPointerDown={cardLongPress.onPointerDown}
+            onPointerUp={cardLongPress.onPointerUp}
+            onPointerLeave={cardLongPress.onPointerLeave}
+            onPointerCancel={cardLongPress.onPointerCancel}
+            onContextMenu={cardLongPress.onContextMenu}
+            aria-haspopup="dialog"
+            aria-label={`${formatDistance(cardDistance, language)} ${cardText}. ${t('navigation.repeatHint')}`}
+          >
+            <span className={navStyles.topCardIcon}>
+              {zoneActive ? (
+                <OctagonAlert size={36} aria-hidden />
+              ) : returning ? (
+                <ArrowUp
+                  size={36}
+                  aria-hidden
+                  style={{
+                    transform: `rotate(${(run.rejoin!.bearingDegrees - run.heading).toFixed(0)}deg)`,
+                  }}
+                />
+              ) : (
+                <Icon size={36} aria-hidden />
+              )}
+            </span>
+            <span className={navStyles.topCardDistance}>
+              {formatDistance(cardDistance, language)}
+            </span>
+            <span className={navStyles.topCardText}>{cardText}</span>
+          </button>
+          {showInstruction && maneuver && (
+            <button
+              type="button"
+              className={navStyles.topCardRepeat}
+              onClick={repeatInstruction}
+              aria-label={t('navigation.repeatInstruction')}
+              title={t('navigation.repeatInstruction')}
+            >
+              <AudioLines size={22} aria-hidden />
+            </button>
           )}
-        </span>
-        <span className={styles.navBannerText}>
-          <span className={styles.navDistance}>
-            {formatDistance(
-              zoneActive
-                ? run.zoneAlert!.distanceMeters
-                : returning
-                  ? run.rejoin!.distanceMeters
-                  : run.distanceToManeuverMeters,
-              language,
-            )}
-          </span>
-          <span className={styles.navInstruction}>
-            {zoneActive
-              ? t(run.zoneAlert!.inside ? 'navigation.insideZone' : 'maneuver.zone_enter', {
-                  zone: language === 'he' ? run.zoneAlert!.zone.nameHe : run.zoneAlert!.zone.name,
-                })
-              : returning
-                ? t('navigation.returnToRoute')
-                : recalculating
-                  ? t('navigation.recalculating')
-                  : instruction}
-          </span>
-        </span>
-        <ChevronDown size={22} aria-hidden className={styles.navBannerChevron} />
-      </button>
+        </div>
 
-      {next && !zoneActive && !returning && (
-        <SecondTurn next={next} language={language} onRepeat={repeatInstruction} />
-      )}
+        {maneuver?.lanes &&
+          maneuver.lanes.length > 0 &&
+          showInstruction &&
+          run.distanceToManeuverMeters <= LANES_SHOW_WITHIN_METERS && (
+            <LaneRow lanes={maneuver.lanes} />
+          )}
 
-      {maneuver?.lanes &&
-        maneuver.lanes.length > 0 &&
-        !zoneActive &&
-        !returning &&
-        run.distanceToManeuverMeters <= LANES_SHOW_WITHIN_METERS && (
-          <LaneRow lanes={maneuver.lanes} />
+        {next && showInstruction && next.distanceMeters <= THEN_SHOW_WITHIN_METERS && (
+          <SecondTurn next={next} language={language} />
         )}
 
-      {zoneActive && zoneReason && (
-        <div className={`${styles.navThen} ${styles['navThen--zone']}`}>{zoneReason}</div>
-      )}
+        {zoneActive && zoneReason && <div className={navStyles.zoneReason}>{zoneReason}</div>}
+      </div>
 
       {/* Connectivity/GPS status sits right under the instruction card, so a lost fix or dropped
           connection is seen without taking the eyes off the guidance. GPS is only meaningful for
@@ -632,6 +657,7 @@ export function Navigation() {
           vehicleHeading={run.heading}
           verifiedClean={route.verifiedClean}
           focusOnVehicle
+          followOffset={DRIVER_BELOW_CENTER}
           disablePoi
           camera={drivingCamera}
           onCameraChange={patchCamera}
@@ -661,7 +687,12 @@ export function Navigation() {
           }}
         />
 
-        <StreetPill street={currentStep?.street ?? null} roadRef={currentStep?.roadRef ?? null} />
+        {/* The road being driven, just under the car while following, as Waze shows it. */}
+        <StreetPill
+          street={currentStep?.street ?? null}
+          roadRef={currentStep?.roadRef ?? null}
+          underCar={following}
+        />
 
         {speeding && <div className={navStyles.speedingFrame} aria-hidden />}
 
@@ -696,118 +727,77 @@ export function Navigation() {
       )}
 
       {simulated && (
-        <div className={styles.simulationBar}>
-          <span>{t('navigation.simulationOn')}</span>
-          <IconButton
-            label={run.paused ? t('navigation.resume') : t('navigation.pause')}
-            icon={run.paused ? <Play size={18} /> : <Pause size={18} />}
-            onClick={() => run.setPaused(!run.paused)}
-          />
-          <IconButton
-            label={t('common.back')}
-            icon={<SkipBack size={18} className={styles.backIcon} />}
-            onClick={() => run.jumpToManeuver(run.currentManeuverIndex - 1)}
-          />
-          <IconButton
-            label={t('common.continue')}
-            icon={<SkipForward size={18} className={styles.backIcon} />}
-            onClick={() => run.jumpToManeuver(run.currentManeuverIndex + 1)}
-          />
-          <IconButton
-            label={t('navigation.restart')}
-            icon={<RotateCcw size={18} />}
-            onClick={run.restart}
-          />
-          <span className={styles.simulationSpacer} />
-          {SPEEDS.map((value) => (
-            <button
-              key={value}
-              type="button"
-              className={`${styles.quickChip} ${styles.speedChip}`}
-              data-selected={run.speed === value}
-              aria-pressed={run.speed === value}
-              onClick={() => run.setSpeed(value)}
-            >
-              {value}x
-            </button>
-          ))}
-        </div>
+        <SimulationStrip
+          paused={run.paused}
+          speed={run.speed}
+          onTogglePause={() => run.setPaused(!run.paused)}
+          onPreviousStep={() => run.jumpToManeuver(run.currentManeuverIndex - 1)}
+          onNextStep={() => run.jumpToManeuver(run.currentManeuverIndex + 1)}
+          onSetSpeed={run.setSpeed}
+          onRestart={run.restart}
+        />
       )}
 
-      <div className={styles.navBottom}>
-        <div className={styles.navMetrics}>
-          <span className={styles.navMetric}>
-            <span className={styles.navMetricValue}>
-              {formatDuration(run.durationRemainingSeconds, language)}
-            </span>
-            <span className={styles.navMetricLabel}>{t('navigation.remaining')}</span>
-          </span>
-          <span className={styles.navMetric}>
-            <span className={styles.navMetricValue}>
-              {formatDistance(run.distanceRemainingMeters, language)}
-            </span>
-            <span className={styles.navMetricLabel}>{t('route.distance')}</span>
-          </span>
-          <span className={styles.navMetric}>
-            <span className={styles.navMetricValue}>
-              {formatArrival(run.durationRemainingSeconds, language)}
-            </span>
-            <span className={styles.navMetricLabel}>{t('navigation.eta')}</span>
-          </span>
-        </div>
-        <IconButton
-          label={t('report.flagAction')}
-          data-tour="flag"
-          icon={<Flag size={22} />}
-          onClick={() => {
-            const point = run.position ?? null;
-            setMarks((current) => [...current, { location: point, at: Date.now() }]);
-            toast.show(t('report.flagged'), 'info');
-          }}
-        />
-        <IconButton
-          label={t('navigation.allSteps')}
-          data-tour="steps"
-          icon={<ListOrdered size={22} />}
-          onClick={() => setStepsOpen(true)}
-        />
-        {REPORTING_ENABLED && (
+      <DriveBottomBar
+        language={language}
+        durationRemainingSeconds={run.durationRemainingSeconds}
+        distanceRemainingMeters={run.distanceRemainingMeters}
+        delayed={(bundle?.delaySeconds ?? 0) > TRAFFIC_DELAY_NOTICE_SECONDS}
+        expanded={actionsOpen}
+        onToggleExpanded={() => setActionsOpen((open) => !open)}
+        muteButton={
           <IconButton
-            label={t('navigation.report')}
-            variant="solid"
-            icon={<Plus size={22} />}
-            onClick={() => setReportOpen(true)}
+            label={`${
+              preferences.voiceEnabled ? t('navigation.muteVoice') : t('navigation.unmuteVoice')
+            }. ${t('navigation.voiceLongPress')}`}
+            icon={preferences.voiceEnabled ? <Volume2 size={22} /> : <VolumeX size={22} />}
+            data-tour="voice"
+            onPointerDown={muteLongPress.onPointerDown}
+            onPointerUp={muteLongPress.onPointerUp}
+            onPointerLeave={muteLongPress.onPointerLeave}
+            onPointerCancel={muteLongPress.onPointerCancel}
+            onContextMenu={muteLongPress.onContextMenu}
+            onClick={() => {
+              if (muteLongPress.consumeLongPress()) return;
+              update({ voiceEnabled: !preferences.voiceEnabled });
+            }}
           />
-        )}
-        <IconButton
-          label={`${
-            preferences.voiceEnabled ? t('navigation.muteVoice') : t('navigation.unmuteVoice')
-          }. ${t('navigation.voiceLongPress')}`}
-          icon={preferences.voiceEnabled ? <Volume2 size={22} /> : <VolumeX size={22} />}
-          data-tour="voice"
-          onPointerDown={muteLongPress.onPointerDown}
-          onPointerUp={muteLongPress.onPointerUp}
-          onPointerLeave={muteLongPress.onPointerLeave}
-          onPointerCancel={muteLongPress.onPointerCancel}
-          onContextMenu={muteLongPress.onContextMenu}
-          onClick={() => {
-            if (muteLongPress.consumeLongPress()) return;
-            update({ voiceEnabled: !preferences.voiceEnabled });
-          }}
-        />
-        <IconButton
-          label={t('navigation.stop')}
-          variant="primary"
-          icon={<X size={22} />}
-          onClick={() => setConfirmEnd(true)}
-        />
-      </div>
+        }
+        onOpenSteps={() => {
+          setActionsOpen(false);
+          setStepsOpen(true);
+        }}
+        onOpenVoiceSettings={() => {
+          setActionsOpen(false);
+          setVoiceDialogOpen(true);
+        }}
+        onMarkProblem={() => {
+          const point = run.position ?? null;
+          setMarks((current) => [...current, { location: point, at: Date.now() }]);
+          setActionsOpen(false);
+          toast.show(t('report.flagged'), 'info');
+        }}
+        onReport={
+          REPORTING_ENABLED
+            ? () => {
+                setActionsOpen(false);
+                setReportOpen(true);
+              }
+            : undefined
+        }
+        onStop={() => {
+          setActionsOpen(false);
+          setConfirmEnd(true);
+        }}
+      />
 
       <StepList
         open={stepsOpen}
         onClose={() => setStepsOpen(false)}
         route={route}
         currentIndex={run.currentManeuverIndex}
+        events={events}
+        travelledMeters={run.travelledMeters}
       />
       {REPORTING_ENABLED && (
         <ReportSheet open={reportOpen} onClose={() => setReportOpen(false)} onReport={report} />

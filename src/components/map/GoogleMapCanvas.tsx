@@ -1,16 +1,18 @@
 import { useEffect, useMemo, useRef } from 'react';
-import type { DangerZoneFeature, GeoJsonLineString, ZoneFeature } from '@dk/shared';
+import type { DangerZoneFeature, GeoJsonLineString, LatLng, ZoneFeature } from '@dk/shared';
 // Aliased: the overlays below keep their drawn polygons in a plain `Map`, which the component of
 // the same name would otherwise shadow.
 import { APIProvider, Map as GoogleMap, Marker, useMap, useMapsLibrary } from '@vis.gl/react-google-maps';
 
 import { env } from '@/env';
-import { nearestPointIndex, toLatLngs } from '@/lib/geo';
+import { distanceMeters, toLatLngs } from '@/lib/geo';
 import { tokenColor } from '@/lib/tokenColor';
 import type { GeoBox } from '@/lib/zoneFilter';
 import { EVENT_EMOJI, type RouteEvent, type TrafficSegment } from '@/navigation/events';
 
+import { type GlideFeed, type Pose, useGlideFeed } from './glide';
 import styles from './map.module.css';
+import { type RouteSplit, splitRouteAt } from './routeSplit';
 import type { MapCanvasProps, SelectedZone } from './types';
 
 const DEFAULT_ZOOM = 14;
@@ -37,6 +39,8 @@ const ROUTE_ACTIVE = '#2D8CFF';
 const ROUTE_ALT = '#9AA5B1';
 // Unverified (a route that could not be proven clean): the same two-layer treatment in danger red.
 const ROUTE_CASING_DANGER = '#7F1D1D';
+/** The stretch already driven: grey, beneath the route ahead. */
+const ROUTE_TRAVELED = '#9AA0A6';
 
 export function GoogleMapCanvas(props: MapCanvasProps) {
   const centre = props.vehicle ?? props.center ?? props.origin ?? { lat: 32.0807, lng: 34.8338 };
@@ -48,24 +52,29 @@ export function GoogleMapCanvas(props: MapCanvasProps) {
   const following = Boolean(props.camera) && (props.camera?.follow ?? true) && Boolean(focusPoint);
   const mapHeadingUp = following && Boolean(props.camera?.headingUp) && Boolean(props.vehicle);
 
-  // Draw only the road ahead: from the vehicle to the destination. The nearest route vertex to
-  // the vehicle is the slice point; the exact vehicle point is prepended so the line starts under
-  // the marker. Traffic keeps the full route so its by-index segments stay aligned; it is told
-  // where the vehicle is so it can drop segments already behind.
-  const trimIndex = useMemo(() => {
-    if (!props.route || !props.vehicle) return null;
-    const points = toLatLngs(props.route.coordinates);
-    if (points.length === 0) return null;
-    return nearestPointIndex(points, props.vehicle);
-  }, [props.route, props.vehicle]);
+  // The route is split where the vehicle is: the part ahead in the route colours, the part
+  // already driven in grey beneath it. The split follows the fixes; the shared end point between
+  // the two rides the glided marker on every frame. Traffic keeps the full route so its by-index
+  // segments stay aligned, and drops the segments already behind.
+  const routePoints = useMemo(
+    () => (props.route ? toLatLngs(props.route.coordinates) : []),
+    [props.route],
+  );
+  const split = useMemo(
+    () => (props.vehicle ? splitRouteAt(routePoints, props.vehicle) : null),
+    [routePoints, props.vehicle],
+  );
 
-  const drawnRoute = useMemo<GeoJsonLineString | null | undefined>(() => {
-    if (!props.route) return props.route;
-    if (trimIndex == null || !props.vehicle) return props.route;
-    const ahead = props.route.coordinates.slice(trimIndex);
-    const vehiclePoint: [number, number] = [props.vehicle.lng, props.vehicle.lat];
-    return { type: 'LineString', coordinates: [vehiclePoint, ...ahead] };
-  }, [props.route, trimIndex, props.vehicle]);
+  // The vehicle glides between fixes; the marker, the route split and the following camera all
+  // read the same glided pose on every animation frame.
+  const glideTarget: Pose | null = props.vehicle
+    ? {
+        position: props.vehicle,
+        heading: props.vehicleHeading ?? 0,
+        zoom: props.camera?.zoom ?? DRIVING_ZOOM,
+      }
+    : null;
+  const glide = useGlideFeed(glideTarget);
 
   return (
     // Not selectable: a drag on the map is a pan, never the start of a text selection.
@@ -108,21 +117,22 @@ export function GoogleMapCanvas(props: MapCanvasProps) {
           {/* The unavoided comparison route: a clear warning style, never the selected one. */}
           <Line geometry={props.unavoidedRoute} color={tokenColor('warning')} weight={5} dashed />
           {/* Selected route: a dimensional casing + active line, always on top of alternatives. */}
-          <RouteLine geometry={drawnRoute} verifiedClean={props.verifiedClean} />
+          <RouteLine
+            geometry={props.route}
+            verifiedClean={props.verifiedClean}
+            split={split}
+            glide={glide}
+          />
           <Traffic
             route={props.route}
             traffic={props.traffic ?? []}
-            trimIndex={trimIndex ?? 0}
+            trimIndex={split?.behindEnd ?? 0}
           />
           {props.origin && <Marker position={props.origin} />}
           {props.destination && <Marker position={props.destination} />}
           <Events events={props.events ?? []} />
-          <Vehicle
-            position={props.vehicle}
-            heading={props.vehicleHeading}
-            headingUp={mapHeadingUp}
-          />
-          <Camera {...props} />
+          <Vehicle glide={glide} headingUp={mapHeadingUp} />
+          <Camera {...props} glide={glide} />
         </GoogleMap>
       </APIProvider>
     </div>
@@ -414,35 +424,57 @@ function Line({
  * The selected route, drawn Waze-style: a darker casing under a brighter active line so the road
  * reads as dimensional. An unverified route (could not be proven zone-clean) keeps a clear
  * warning look - danger red, dashed active - while still getting the two-layer casing treatment.
+ * While driving (`split` given) only the road ahead gets that treatment; the part already driven
+ * is drawn in grey beneath it, and the point where the two meet follows the glided marker.
  */
 function RouteLine({
   geometry,
   verifiedClean,
+  split,
+  glide,
 }: {
   geometry: GeoJsonLineString | null | undefined;
   verifiedClean?: boolean;
+  split?: RouteSplit | null;
+  glide?: GlideFeed;
 }) {
   const map = useMap();
   const maps = useMapsLibrary('maps');
+  // Each layer is a long body (re-pathed only when the split moves) plus a two-point link to the
+  // marker (re-pathed every frame), so a frame never rebuilds the whole route. Paths are always
+  // set through setOptions: getPath/setPath are not reliable on every Maps build.
+  const lines = useRef<{
+    traveled: google.maps.Polyline;
+    traveledLink: google.maps.Polyline;
+    casing: google.maps.Polyline;
+    casingLink: google.maps.Polyline;
+    active: google.maps.Polyline;
+    activeLink: google.maps.Polyline;
+  } | null>(null);
 
   useEffect(() => {
     if (!map || !maps || !geometry) return;
-    const path = geometry.coordinates.map(([lng, lat]) => ({ lat, lng }));
     const unverified = verifiedClean === false;
     const casingColor = unverified ? ROUTE_CASING_DANGER : ROUTE_CASING;
     const activeColor = unverified ? tokenColor('danger') : ROUTE_ACTIVE;
 
-    const casing = new maps.Polyline({
-      path,
+    const traveledOptions: google.maps.PolylineOptions = {
+      strokeColor: ROUTE_TRAVELED,
+      strokeWeight: 10,
+      strokeOpacity: 1,
+      zIndex: 1,
+      clickable: false,
+      map,
+    };
+    const casingOptions: google.maps.PolylineOptions = {
       strokeColor: casingColor,
       strokeWeight: 12,
       strokeOpacity: 1,
       zIndex: 1,
       clickable: false,
       map,
-    });
-    const active = new maps.Polyline({
-      path,
+    };
+    const activeOptions: google.maps.PolylineOptions = {
       strokeColor: activeColor,
       // A dashed active line signals the unverified warning; a clean route is a solid bright line.
       strokeWeight: unverified ? 0 : 8,
@@ -465,49 +497,108 @@ function RouteLine({
         : undefined,
       clickable: false,
       map,
-    });
+    };
+    const drawn = {
+      traveled: new maps.Polyline(traveledOptions),
+      traveledLink: new maps.Polyline(traveledOptions),
+      casing: new maps.Polyline(casingOptions),
+      casingLink: new maps.Polyline(casingOptions),
+      active: new maps.Polyline(activeOptions),
+      activeLink: new maps.Polyline(activeOptions),
+    };
+    lines.current = drawn;
     return () => {
-      casing.setMap(null);
-      active.setMap(null);
+      lines.current = null;
+      Object.values(drawn).forEach((line) => line.setMap(null));
     };
   }, [map, maps, geometry, verifiedClean]);
+
+  // The bodies change only when the vehicle passes a vertex (or the route changes).
+  const behindEnd = split?.behindEnd ?? null;
+  const aheadStart = split?.aheadStart ?? null;
+  useEffect(() => {
+    const drawn = lines.current;
+    if (!drawn || !geometry) return;
+    const path = geometry.coordinates.map(([lng, lat]) => ({ lat, lng }));
+    if (behindEnd === null || aheadStart === null) {
+      for (const line of [drawn.traveled, drawn.traveledLink, drawn.casingLink, drawn.activeLink]) {
+        line.setOptions({ path: [] });
+      }
+      drawn.casing.setOptions({ path });
+      drawn.active.setOptions({ path });
+      return;
+    }
+    const traveled = path.slice(0, behindEnd + 1);
+    const ahead = path.slice(aheadStart);
+    drawn.traveled.setOptions({ path: traveled });
+    drawn.casing.setOptions({ path: ahead });
+    drawn.active.setOptions({ path: ahead });
+
+    // Every frame: the links run from the marker to the nearest vertex on either side.
+    const link = (pose: Pose | null) => {
+      const here = pose?.position;
+      if (!here || lines.current !== drawn) return;
+      const last = traveled[traveled.length - 1];
+      const first = ahead[0];
+      drawn.traveledLink.setOptions({ path: last ? [last, here] : [] });
+      drawn.casingLink.setOptions({ path: first ? [here, first] : [] });
+      drawn.activeLink.setOptions({ path: first ? [here, first] : [] });
+    };
+    link(glide?.current() ?? null);
+    return glide?.subscribe(link);
+  }, [geometry, verifiedClean, map, maps, behindEnd, aheadStart, glide]);
 
   return null;
 }
 
+/** The location arrow. Moved imperatively on every glided frame, outside React. */
 function Vehicle({
-  position,
-  heading,
+  glide,
   headingUp,
 }: {
-  position: MapCanvasProps['vehicle'];
-  heading: MapCanvasProps['vehicleHeading'];
+  glide: GlideFeed;
   /** True when the map itself is rotated to the heading; the arrow then points straight up. */
   headingUp: boolean;
 }) {
-  const maps = useMapsLibrary('maps');
-  if (!position || !maps) return null;
+  const map = useMap();
+  const maps = useMapsLibrary('marker');
 
-  // The Symbol rotation is measured in screen space, not map space. On a heading-up map the world
-  // is already turned so travel points up, so the arrow must sit at 0; north-up rotates by heading.
-  const rotation = headingUp ? 0 : heading ?? 0;
-
-  return (
-    <Marker
-      position={position}
-      icon={{
+  useEffect(() => {
+    if (!map || !maps) return;
+    const marker = new google.maps.Marker({ map, clickable: false, zIndex: 1000, visible: false });
+    let rotation: number | null = null;
+    const apply = (pose: Pose | null) => {
+      if (!pose) {
+        marker.setVisible(false);
+        return;
+      }
+      marker.setPosition(pose.position);
+      marker.setVisible(true);
+      // The Symbol rotation is measured in screen space, not map space. On a heading-up map the
+      // world is already turned so travel points up, so the arrow sits at 0; north-up rotates it.
+      const wanted = headingUp ? 0 : pose.heading;
+      if (rotation !== null && Math.abs(wanted - rotation) < 0.5) return;
+      rotation = wanted;
+      marker.setIcon({
         path: google.maps.SymbolPath.FORWARD_CLOSED_ARROW,
-        scale: 7,
-        rotation,
+        scale: 8,
+        rotation: wanted,
         fillColor: tokenColor('primary'),
         fillOpacity: 1,
         strokeColor: tokenColor('surface'),
         strokeWeight: 2,
-      }}
-    />
-  );
-}
+      });
+    };
+    apply(glide.current());
+    const unsubscribe = glide.subscribe(apply);
+    return () => {
+      unsubscribe();
+      marker.setMap(null);
+    };
+  }, [map, maps, glide, headingUp]);
 
+  return null;
+}
 /** Frames the route once, then follows the vehicle while driving. */
 function Camera({
   zones,
@@ -515,18 +606,23 @@ function Camera({
   destination,
   route,
   vehicle,
-  vehicleHeading,
   focusOnVehicle,
+  followOffset = 0,
   center,
   camera,
   onCameraChange,
-}: MapCanvasProps) {
+  glide,
+}: MapCanvasProps & { glide: GlideFeed }) {
   const map = useMap();
   const core = useMapsLibrary('core');
   const focusPoint = focusOnVehicle ? vehicle : center;
   const following = Boolean(camera) && (camera?.follow ?? true) && Boolean(focusPoint);
-  // The zoom this component last wrote, so a zoom_changed event can be told apart from a pinch.
-  const appliedZoom = useRef<number | null>(null);
+  // The zooms this component wrote last, so a zoom_changed event can be told apart from a pinch.
+  // Several are kept: while the zoom glides, an event may report a zoom from a frame or two ago.
+  const appliedZooms = useRef<number[]>([]);
+  const noteZoom = (zoom: number) => {
+    appliedZooms.current = [zoom, ...appliedZooms.current].slice(0, 6);
+  };
 
   // Best effort: when the driver drags the map, stop following so the camera does not fight
   // them. Recentre (or the overview toggle) turns following back on.
@@ -542,13 +638,15 @@ function Camera({
     if (!map || !onCameraChange || !following) return;
     const listener = map.addListener('zoom_changed', () => {
       const zoom = map.getZoom();
-      if (zoom == null || appliedZoom.current === null) return;
-      if (Math.abs(zoom - appliedZoom.current) < 0.01) return;
-      appliedZoom.current = zoom;
+      if (zoom == null || appliedZooms.current.length === 0) return;
+      if (appliedZooms.current.some((applied) => Math.abs(zoom - applied) < 0.01)) return;
+      noteZoom(zoom);
+      // Hold the pinched zoom from this frame on, instead of gliding back to it from the old one.
+      glide.setZoom(zoom);
       onCameraChange({ zoom, autoZoom: false });
     });
     return () => listener?.remove();
-  }, [map, onCameraChange, following]);
+  }, [map, onCameraChange, following, glide]);
 
   // Frames the trip: the route and its endpoints. Deliberately not keyed on the zones - the drawn
   // zone set follows the camera now, so re-fitting whenever it changes would snap the map back and
@@ -592,21 +690,117 @@ function Camera({
     framedFromZones.current = true;
   }, [map, core, zones, route, origin, destination, following]);
 
+  // Following the driving vehicle: the camera rides the glide, frame by frame, instead of
+  // jumping to each fix. Heading up turns the map with the glided heading.
+  const followVehicle = following && Boolean(focusOnVehicle && vehicle);
+  const headingUp = Boolean(camera?.headingUp);
   useEffect(() => {
-    if (!map || !following || !focusPoint) return;
+    if (!map || !followVehicle) return;
+    // The browser map has no camera padding, so the car is placed low by aiming the camera a
+    // little ahead of it. The overlay only lends its projection, to measure how far ahead.
+    const probe = new google.maps.OverlayView();
+    probe.onAdd = () => undefined;
+    probe.draw = () => undefined;
+    probe.onRemove = () => undefined;
+    probe.setMap(map);
+    // Driving is always a 3D roadmap: a fixed tilt so streets and buildings render in
+    // perspective, regardless of the heading-up/north-up toggle. Needs the vector map;
+    // ignored where unsupported.
+    map.setTilt?.(DRIVING_TILT);
+    const apply = (pose: Pose | null) => {
+      if (!pose) return;
+      noteZoom(pose.zoom);
+      try {
+        moveTo(pose);
+      } catch {
+        // A map whose API did not finish loading cannot move; the drive goes on without it.
+      }
+    };
+    const moveTo = (pose: Pose) => {
+      const heading = headingUp ? pose.heading : 0;
+      const ahead = followOffset > 0 ? lowCarOffsetMeters(map, probe, pose, followOffset) : 0;
+      const center = ahead > 0 ? offsetPoint(pose.position, heading, ahead) : pose.position;
+      if (map.moveCamera) {
+        map.moveCamera({ center, zoom: pose.zoom, heading, tilt: DRIVING_TILT });
+      } else {
+        map.setCenter(center);
+        map.setZoom(pose.zoom);
+        map.setHeading?.(heading);
+      }
+    };
+    apply(glide.current());
+    const unsubscribe = glide.subscribe(apply);
+    return () => {
+      unsubscribe();
+      probe.setMap(null);
+    };
+  }, [map, followVehicle, headingUp, glide, followOffset]);
+
+  // Following a fixed centre (the home screen): no glide, just keep it in view.
+  useEffect(() => {
+    if (!map || !following || !focusPoint || followVehicle) return;
     map.panTo(focusPoint);
     if (camera) {
-      appliedZoom.current = camera.zoom;
+      noteZoom(camera.zoom);
       map.setZoom(camera.zoom);
-      // Heading up needs a vector map and only applies to the driving vehicle; where it is
-      // unsupported this is simply ignored.
-      map.setHeading?.(camera.headingUp && vehicle ? vehicleHeading ?? 0 : 0);
-      // Driving is always a 3D roadmap: a fixed tilt so streets and buildings render in
-      // perspective, regardless of the heading-up/north-up toggle. Needs the vector map;
-      // ignored where unsupported.
+      map.setHeading?.(0);
       map.setTilt?.(DRIVING_TILT);
     }
-  }, [map, following, focusPoint, vehicle, vehicleHeading, camera]);
+  }, [map, following, focusPoint, followVehicle, camera]);
 
   return null;
+}
+
+const METERS_PER_DEGREE_LAT = 111_320;
+
+/** The point `meters` from `from` along `bearing` (degrees). Flat-earth: fine over a few km. */
+function offsetPoint(from: LatLng, bearing: number, meters: number): LatLng {
+  const radians = (bearing * Math.PI) / 180;
+  const lat = from.lat + (meters * Math.cos(radians)) / METERS_PER_DEGREE_LAT;
+  const lng =
+    from.lng +
+    (meters * Math.sin(radians)) / (METERS_PER_DEGREE_LAT * Math.cos((from.lat * Math.PI) / 180));
+  return { lat, lng };
+}
+
+/**
+ * How far ahead of the car to aim the camera so the car shows `fraction` of the map height below
+ * the middle. Measured on the map as it is drawn now (tilt included) through the overlay's
+ * projection, then scaled to the zoom being applied; a top-down estimate stands in until the
+ * projection is ready.
+ */
+function lowCarOffsetMeters(
+  map: google.maps.Map,
+  probe: google.maps.OverlayView,
+  pose: Pose,
+  fraction: number,
+): number {
+  // A map whose API did not finish loading (a filtered network) may lack its div or projection.
+  const div = map.getDiv?.() as HTMLElement | undefined;
+  const width = div?.clientWidth ?? 0;
+  const height = div?.clientHeight ?? 0;
+  if (height === 0) return 0;
+  const pixels = height * fraction;
+  try {
+    const projection = probe.getProjection();
+    const center = map.getCenter();
+    const zoom = map.getZoom();
+    if (projection && center && zoom != null) {
+      const below = projection.fromContainerPixelToLatLng(
+        new google.maps.Point(width / 2, height / 2 + pixels),
+      );
+      if (below) {
+        const measured = distanceMeters({ lat: center.lat(), lng: center.lng() }, {
+          lat: below.lat(),
+          lng: below.lng(),
+        });
+        if (measured > 0) return measured * Math.pow(2, zoom - pose.zoom);
+      }
+    }
+  } catch {
+    // Fall through to the top-down estimate.
+  }
+  const metersPerPixel =
+    (156_543.03392 * Math.cos((pose.position.lat * Math.PI) / 180)) / Math.pow(2, pose.zoom);
+  return pixels * metersPerPixel;
 }

@@ -66,35 +66,22 @@ export function LaneRow({ lanes }: { lanes: Lane[] }) {
   );
 }
 
-/**
- * The step after the current one, small, under the banner. Tapping it repeats the current
- * instruction aloud.
- */
-export function SecondTurn({
-  next,
-  language,
-  onRepeat,
-}: {
-  next: Maneuver;
-  language: Language;
-  onRepeat: () => void;
-}) {
+/** The "then" strip is shown only when the turn after the next one follows closely. */
+export const THEN_SHOW_WITHIN_METERS = 300;
+
+/** The step after the current one, small, under the instruction card. */
+export function SecondTurn({ next, language }: { next: Maneuver; language: Language }) {
   const { t } = useTranslation();
   const Icon = maneuverIcon(next.action);
   return (
-    <button
-      type="button"
-      className={styles.secondTurn}
-      onClick={onRepeat}
-      aria-label={t('navigation.repeatInstruction')}
-    >
+    <div className={styles.secondTurn}>
       <span className={styles.secondTurnLead}>{t('navigation.then')}</span>
-      <Icon size={22} aria-hidden className={styles.secondTurnIcon} />
+      <Icon size={20} aria-hidden className={styles.secondTurnIcon} />
       <span className={styles.secondTurnDistance}>
         {formatDistance(next.distanceMeters, language)}
       </span>
       <span className={styles.secondTurnText}>{maneuverText(next, t, language)}</span>
-    </button>
+    </div>
   );
 }
 
@@ -108,8 +95,19 @@ function pillSize(text: string): 'large' | 'medium' | 'small' {
   return 'small';
 }
 
-/** The road the vehicle is on: "Road 4 • Herzl", or just the street name. */
-export function StreetPill({ street, roadRef }: { street: string | null; roadRef: string | null }) {
+/**
+ * The road the vehicle is on: "Road 4 • Herzl", or just the street name. While the camera follows
+ * the car it sits just under the car (`underCar`); otherwise at the bottom of the map.
+ */
+export function StreetPill({
+  street,
+  roadRef,
+  underCar = false,
+}: {
+  street: string | null;
+  roadRef: string | null;
+  underCar?: boolean;
+}) {
   const { t } = useTranslation();
   const parts = [roadRef ? t('navigation.road', { ref: roadRef }) : null, street].filter(
     (part): part is string => Boolean(part),
@@ -117,7 +115,7 @@ export function StreetPill({ street, roadRef }: { street: string | null; roadRef
   if (parts.length === 0) return null;
   const text = parts.join(' • ');
   return (
-    <div className={styles.streetPill} data-size={pillSize(text)}>
+    <div className={styles.streetPill} data-size={pillSize(text)} data-under-car={underCar}>
       {text}
     </div>
   );

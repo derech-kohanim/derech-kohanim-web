@@ -292,7 +292,17 @@
     "repeatInstruction": "Repeat the instruction",
     "road": "Road {{ref}}",
     "voiceLongPress": "Long press opens the voice settings",
-    "speedLimit": "Speed limit {{limit}} km/h"
+    "speedLimit": "Speed limit {{limit}} km/h",
+    "moreActions": "More actions",
+    "fewerActions": "Close actions",
+    "simulationShort": "Demo",
+    "driveSummary": "{{time}} · {{distance}}",
+    "onRouteTitle": "On the route",
+    "onRouteEmpty": "No alerts on the route ahead",
+    "repeatHint": "Tap for the list of turns, press and hold to hear the instruction again",
+    "previousStep": "Previous turn",
+    "nextStep": "Next turn",
+    "arrivalAt": "Arrival at {{time}}"
   },
   "events": {
     "zone": "Forbidden zone",
@@ -587,7 +597,7 @@
     "drive": {
       "banner": {
         "title": "What to do now",
-        "body": "The next turn is at the top, the one after it below. The voice says the same."
+        "body": "The next turn is at the top. Tap it for every turn and the alerts on the route, press and hold to hear it again."
       },
       "speed": {
         "title": "The speed limit here",
@@ -598,8 +608,8 @@
         "body": "Tap to mute. Press and hold for the voice settings."
       },
       "steps": {
-        "title": "Every turn in a list",
-        "body": "All the turns to the destination, including the zones the route avoids."
+        "title": "Everything else in the menu",
+        "body": "Tap here for the list of turns, the voice settings, flagging a problem on the way and stopping."
       },
       "flag": {
         "title": "Flag a problem on the way",

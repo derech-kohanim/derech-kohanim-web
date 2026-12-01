@@ -8,9 +8,12 @@ import type {
 } from '@dk/shared';
 import { useTranslation } from 'react-i18next';
 
+import { toLatLngs } from '@/lib/geo';
 import { EVENT_EMOJI, type TrafficSegment } from '@/navigation/events';
 
+import { useGlidedPose } from './glide';
 import styles from './map.module.css';
+import { splitRouteAt } from './routeSplit';
 import type { MapCanvasProps } from './types';
 
 const ZONE_CLASS: Record<Stringency, string> = {
@@ -115,6 +118,7 @@ export function SchematicMap({
   vehicleHeading,
   verifiedClean = true,
   focusOnVehicle = false,
+  followOffset = 0,
   center,
   camera,
   onVisibleBoundsChange,
@@ -123,14 +127,31 @@ export function SchematicMap({
 }: MapCanvasProps) {
   const { t } = useTranslation();
 
+  // The vehicle, the driving zoom and the heading glide between fixes, frame by frame; the frame
+  // and the marker are drawn from the glided pose. The visible area reported upward stays on the
+  // fixes, so the zone filter does not re-run on every frame.
+  const glided = useGlidedPose(
+    vehicle ? { position: vehicle, heading: vehicleHeading ?? 0, zoom: camera?.zoom ?? 16 } : null,
+  );
+  const shownVehicle = vehicle ? glided?.position ?? vehicle : null;
+  const shownHeading = vehicle ? glided?.heading ?? vehicleHeading : vehicleHeading;
+  const shownZoom = vehicle && glided ? glided.zoom : camera?.zoom ?? 16;
+
   // The point the camera holds: the vehicle while driving, or a given centre (home screen).
   const focusPoint = focusOnVehicle ? vehicle : center;
+  const shownFocus = focusOnVehicle ? shownVehicle : center;
   const following = Boolean(focusPoint) && Boolean(camera) && (camera?.follow ?? true);
+
+  // Where the vehicle cuts the route: the driven part is drawn grey beneath the part ahead.
+  const split = useMemo(
+    () => (route && vehicle ? splitRouteAt(toLatLngs(route.coordinates), vehicle) : null),
+    [route, vehicle],
+  );
 
   const bounds = useMemo(
     () =>
-      following && focusPoint
-        ? boundsAround(focusPoint, camera?.zoom ?? 16)
+      following && shownFocus
+        ? boundsAround(shownFocus, shownZoom)
         : collectBounds(
             [...zones, ...dangerZones],
             [route, naiveRoute, unavoidedRoute, ...alternativeRoutes],
@@ -138,8 +159,8 @@ export function SchematicMap({
           ),
     [
       following,
-      focusPoint,
-      camera?.zoom,
+      shownFocus,
+      shownZoom,
       zones,
       dangerZones,
       route,
@@ -191,6 +212,24 @@ export function SchematicMap({
       .map(([lng, lat], index) => `${index === 0 ? 'M' : 'L'} ${toX(lng)} ${toY(lat)}`)
       .join(' ');
 
+  const pointsPath = (coordinates: [number, number][]) =>
+    coordinates
+      .map(([lng, lat], index) => `${index === 0 ? 'M' : 'L'} ${toX(lng)} ${toY(lat)}`)
+      .join(' ');
+
+  // While driving, the route ahead starts at the drawn marker and the driven part ends there.
+  const here: [number, number] | null = shownVehicle ? [shownVehicle.lng, shownVehicle.lat] : null;
+  const aheadPath =
+    route && split && here
+      ? pointsPath([here, ...route.coordinates.slice(split.aheadStart)])
+      : route
+        ? pathOf(route)
+        : '';
+  const traveledPath =
+    route && split && here
+      ? pointsPath([...route.coordinates.slice(0, split.behindEnd + 1), here])
+      : null;
+
   const segmentPath = (segment: TrafficSegment) =>
     (route?.coordinates.slice(segment.fromIndex, segment.toIndex + 1) ?? [])
       .map(([lng, lat], index) => `${index === 0 ? 'M' : 'L'} ${toX(lng)} ${toY(lat)}`)
@@ -198,10 +237,10 @@ export function SchematicMap({
 
   // Heading up rotates the world around the vehicle; the arrow then points straight up.
   const headingUp = following && (camera?.headingUp ?? false);
-  const rotation = headingUp ? -(vehicleHeading ?? 0) : 0;
-  const arrowRotation = headingUp ? 0 : vehicleHeading ?? 0;
-  const centerX = vehicle ? toX(vehicle.lng) : WIDTH / 2;
-  const centerY = vehicle ? toY(vehicle.lat) : HEIGHT / 2;
+  const rotation = headingUp ? -(shownHeading ?? 0) : 0;
+  const arrowRotation = headingUp ? 0 : shownHeading ?? 0;
+  const centerX = shownVehicle ? toX(shownVehicle.lng) : WIDTH / 2;
+  const centerY = shownVehicle ? toY(shownVehicle.lat) : HEIGHT / 2;
 
   return (
     // Not selectable: the SVG's own <text> glyphs and the hint below would otherwise turn a
@@ -211,6 +250,13 @@ export function SchematicMap({
         viewBox={`0 0 ${WIDTH} ${HEIGHT}`}
         preserveAspectRatio="xMidYMid slice"
         className={styles.svg}
+        // The car sits low while following: the drawing runs past the bottom edge, so its middle
+        // (where the car is) lands `followOffset` of the height below the middle of the map.
+        style={
+          following && focusOnVehicle && followOffset > 0
+            ? { blockSize: `${(1 + 2 * followOffset) * 100}%` }
+            : undefined
+        }
         role="img"
         aria-label={t('map.fallbackTitle')}
       >
@@ -277,10 +323,11 @@ export function SchematicMap({
           )}
           {route && (
             <>
-              <path className={styles.routeCasing} d={pathOf(route)} />
+              {traveledPath && <path className={styles.routeTraveled} d={traveledPath} />}
+              <path className={styles.routeCasing} d={aheadPath} />
               <path
                 className={`${styles.route} ${verifiedClean ? '' : styles['route--unverified']}`}
-                d={pathOf(route)}
+                d={aheadPath}
               />
               {traffic.map((segment, index) => (
                 <path
@@ -312,7 +359,7 @@ export function SchematicMap({
           )}
         </g>
 
-        {vehicle && (
+        {shownVehicle && (
           <g transform={`translate(${centerX} ${centerY})`}>
             <circle className={styles.vehicleHalo} r={30} />
             <g transform={`rotate(${arrowRotation})`}>

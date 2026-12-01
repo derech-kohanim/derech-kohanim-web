@@ -46,8 +46,8 @@ export const TOURS: Record<TourId, TourStep[]> = {
     { id: 'banner', target: 'banner' },
     { id: 'speed', target: 'speed' },
     { id: 'voice', target: 'voice' },
+    // Flagging a problem now lives in the bottom bar's menu, which the 'steps' step covers.
     { id: 'steps', target: 'steps' },
-    { id: 'flag', target: 'flag' },
   ],
 };
 

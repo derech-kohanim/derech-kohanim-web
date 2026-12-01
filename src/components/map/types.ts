@@ -45,6 +45,12 @@ export interface MapCanvasProps {
   verifiedClean?: boolean;
   /** Driving view: keep the vehicle centred instead of framing the whole route. */
   focusOnVehicle?: boolean;
+  /**
+   * While following the vehicle, how far below the middle of the map to place it, as a fraction
+   * of the map height. 0.25 puts the car three quarters of the way down, so most of the map shows
+   * the road ahead, as Waze does.
+   */
+  followOffset?: number;
   /** Point to keep centred when there is no vehicle, e.g. the home screen location. */
   center?: LatLng | null;
   /** Suppress base-map POI clicks. Set while driving so a tap cannot open a details card. */
